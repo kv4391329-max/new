@@ -1,0 +1,6 @@
+{
+  "name": "Русский Голос",
+  "description": "Офлайн-голосовой ввод на русском языке (IME) на базе sherpa-onnx",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

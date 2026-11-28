@@ -1,0 +1,4 @@
+/build
+/libs/*.aar
+/src/main/assets/model/*.onnx
+/src/main/assets/model/tokens.txt

@@ -1,0 +1,122 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # нужно, чтобы выложить APK в Releases
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SHERPA_VERSION: "1.13.7"
+  MODEL_BASE: "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-small-ru-vosk-int8-2025-08-16/resolve/main"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      # sherpa-onnx AAR и русская модель не лежат в git (см. app/.gitignore) — качаем и кэшируем
+      - name: Cache sherpa-onnx AAR and Russian model
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/libs/sherpa-onnx-${{ env.SHERPA_VERSION }}.aar
+            app/src/main/assets/model
+          key: sherpa-${{ env.SHERPA_VERSION }}-ru-zipformer-small-2025-08-16
+
+      - name: Download sherpa-onnx AAR and model (if missing)
+        run: |
+          mkdir -p app/libs app/src/main/assets/model
+          AAR="app/libs/sherpa-onnx-${SHERPA_VERSION}.aar"
+          if [ ! -s "$AAR" ]; then
+            curl -fSL --retry 3 -o "$AAR" \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_VERSION}/sherpa-onnx-${SHERPA_VERSION}.aar"
+          fi
+          for f in encoder.int8.onnx decoder.onnx joiner.int8.onnx tokens.txt; do
+            if [ ! -s "app/src/main/assets/model/$f" ]; then
+              curl -fSL --retry 3 -o "app/src/main/assets/model/$f" "$MODEL_BASE/$f"
+            fi
+          done
+          ls -lh app/libs app/src/main/assets/model
+
+      # Подпись: если заданы секреты — используем их; иначе ключ создаётся один раз и кэшируется,
+      # чтобы новые APK ставились поверх старых без удаления приложения.
+      - name: Restore signing keystore from cache
+        if: env.HAS_KEYSTORE != 'true'
+        uses: actions/cache@v4
+        with:
+          path: my-upload-key.jks
+          key: upload-keystore-v1
+
+      - name: Prepare signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "$HAS_KEYSTORE" = "true" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+            echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            if [ ! -s my-upload-key.jks ]; then
+              keytool -genkeypair -v \
+                -keystore my-upload-key.jks -alias upload \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -storepass android123 -keypass android123 \
+                -dname "CN=RuVoiceIME, OU=Mobile, O=OfflineVoice, C=RU"
+            fi
+            echo "STORE_PASSWORD=android123" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=android123" >> "$GITHUB_ENV"
+          fi
+          echo "KEYSTORE_PATH=${{ github.workspace }}/my-upload-key.jks" >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        run: gradle :app:assembleRelease -PskipAssetDownload=true --stacktrace
+
+      - name: Rename APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/*.apk dist/ru-voice-ime.apk
+          ls -lh dist
+
+      - name: Upload APK as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ru-voice-ime-apk
+          path: dist/ru-voice-ime.apk
+
+      # Прямая ссылка на .apk для скачивания с телефона: репозиторий → Releases
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: dist/ru-voice-ime.apk
+          make_latest: true
